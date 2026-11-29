@@ -1,9 +1,8 @@
 (** 翻訳の正しさ (前向きシミュレーション) の主張。
 
-    式の正常終了の保存は、下記の四つの補助補題を仮定して証明する。
     補助補題とプログラム全体の定理は [Admitted] (未証明) のままであり、
     翻訳全体の正しさが証明済みという意味ではない。 *)
-From Stdlib Require Import String ZArith List.
+From Stdlib Require Import String ZArith List Lia.
 From PyCert Require Import Common Python PythonSem.
 From RocqPython Require Import MiniML MiniMLSem Translate.
 Import ListNotations.
@@ -81,7 +80,18 @@ Lemma locals_relation_lookup vs py_env n v :
   exists pv, plookup (PyLocal (length vs - n)) py_env = Some pv /\
              value_relation v pv.
 Proof.
-Admitted.
+  intros Hlocals; revert n v.
+  induction Hlocals as [py_env | w ws py_env pw Hlookup Hvalue Htail IH];
+    intros n v Hpos Hnth.
+  - destruct n as [|[|n]]; cbn in *; try discriminate; lia.
+  - destruct n as [|[|n]]; [lia | |].
+    + cbn in Hnth; injection Hnth as Heq; subst v.
+      cbn [length Nat.sub]; rewrite Nat.sub_0_r.
+      exists pw; split; assumption.
+    + change (exists pv,
+        plookup (PyLocal (length ws - S n)) py_env = Some pv /\ value_relation v pv).
+      apply IH; [lia | exact Hnth].
+Qed.
 
 (** 対応する値を新しく束縛すると、環境の対応が保たれる。
     MiniML では局所環境の先頭に値を追加し、Python では現在の深さ d に対応する
@@ -91,7 +101,30 @@ Lemma environment_relation_push ml_env py_env v pv :
   environment_relation (push v ml_env)
     ((PyLocal (nesting_depth ml_env), pv) :: py_env).
 Proof.
-Admitted.
+  intros Henv Hvalue.
+  inversion Henv as [env pe Hlocals Hglobals]; subst.
+  unfold nesting_depth.
+  assert (Hfresh : forall vs pe,
+    locals_relation vs pe -> length vs <= length (locals_of ml_env) ->
+    locals_relation vs ((PyLocal (length (locals_of ml_env)), pv) :: pe)).
+  { intros vs pe Hlocals'.
+    induction Hlocals' as [pe | w ws pe pw Hlookup Hw Htail IH]; intros Hbound.
+    - constructor.
+    - econstructor; [| exact Hw | apply IH; cbn in Hbound; lia].
+      cbn [plookup pident_eqb].
+      assert (Hneq : Nat.eqb (length ws) (length (locals_of ml_env)) = false)
+        by (apply Nat.eqb_neq; cbn in Hbound; lia).
+      rewrite Hneq; exact Hlookup. }
+  constructor; cbn [push locals_of globals_of].
+  - econstructor.
+    + cbn [plookup pident_eqb]; rewrite Nat.eqb_refl; reflexivity.
+    + exact Hvalue.
+    + apply Hfresh; [exact Hlocals | lia].
+  - inversion Hglobals as [G pe Hlookup]; subst.
+    constructor; intros g w Hg.
+    destruct (Hlookup g w Hg) as [pw [Hpw Hw]].
+    exists pw; split; [exact Hpw | exact Hw].
+Qed.
 
 (** match の分岐選択とフィールド束縛が、対応する本体の評価環境を作る。
     対象の評価結果が対応し、MiniML で分岐が選ばれたなら、その分岐の本体に
@@ -133,7 +166,7 @@ with evaluate_application_mut := Induction for evaluate_application Sort Prop
 with apply_closure_mut := Induction for apply_closure Sort Prop.
 
 (** 式の正常終了の保存。評価の四つの関係を相互帰納法で扱う。
-    四つの補助補題が未証明であることには注意。 *)
+    match と局所再帰の二つの補助補題が未証明であることには注意。 *)
 Lemma translate_aux_correct py_env ml_env ml_expr v :
   evaluate ml_env ml_expr (Ok v) ->
   environment_relation ml_env py_env ->
