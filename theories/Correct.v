@@ -126,6 +126,200 @@ Proof.
     exists pw; split; [exact Hpw | exact Hw].
 Qed.
 
+(** 分岐列の探索は、選んだ本体と必要なフィールド束縛まで進む。
+    束縛値はワイルドカードなら空、通常の分岐ならフィールドの逆順である。
+    選択後の式の評価を仮定し、分岐探索と対象式の評価だけを扱う。 *)
+Lemma translate_case_select depth py_env scrut brs g vs pvs benv body :
+  find_branch g vs brs = Some (benv, body) ->
+  pyevaluate py_env (translate_aux depth scrut)
+    (Ok (PyVTuple (PyVStr g :: pvs))) ->
+  (benv = [] \/ benv = rev vs) /\
+  forall r,
+    pyevaluate ((PyLocal depth, PyVTuple (PyVStr g :: pvs)) :: py_env)
+      (bind_fields (PyLocal depth) (map PyLocal (seq depth (length benv)))
+        (translate_aux (depth + length benv) body)) r ->
+    pyevaluate py_env (translate_aux depth (MLcase scrut brs)) r.
+Proof.
+  intros Hbranch Hscrut.
+  set (case_env := (PyLocal depth, PyVTuple (PyVStr g :: pvs)) :: py_env).
+  set (chain := fix go (bs : list ml_branch) : pyexpr :=
+    match bs with
+    | [] => py_raise "match failure"%string
+    | (ids, p, b) :: rest =>
+        match p with
+        | Pusual tag =>
+            PyIfExp
+              (PyCompare (PySubscript (PyName (PyLocal depth)) (PyInt 0)) PyEq (PyStr tag))
+              (bind_fields (PyLocal depth) (map PyLocal (seq depth (length ids)))
+                (translate_aux (depth + length ids) b)) (go rest)
+        | Pwild => translate_aux depth b
+        end
+    end).
+  assert (Htag : forall tag, pyevaluate case_env
+    (PyCompare (PySubscript (PyName (PyLocal depth)) (PyInt 0)) PyEq (PyStr tag))
+    (Ok (PyVBool (String.eqb g tag)))).
+  { intros tag; apply pyeval_compare_eq; [| apply pyeval_str].
+    eapply pyeval_subscript_ok.
+    - apply pyeval_name; unfold case_env; cbn [plookup pident_eqb].
+      rewrite Nat.eqb_refl; reflexivity.
+    - apply pyeval_int.
+    - lia.
+    - reflexivity. }
+  assert (Hchain : forall bs bound b, find_branch g vs bs = Some (bound, b) ->
+    (bound = [] \/ bound = rev vs) /\
+    forall r, pyevaluate case_env
+      (bind_fields (PyLocal depth) (map PyLocal (seq depth (length bound)))
+        (translate_aux (depth + length bound) b)) r ->
+      pyevaluate case_env (chain bs) r).
+  { induction bs as [|[[ids pat] b] rest IH]; intros bound body' Hfind.
+    - discriminate.
+    - destruct pat as [tag|]; cbn [find_branch] in Hfind.
+      + destruct (String.eqb g tag) eqn:Heq.
+        * destruct (Nat.eqb (length ids) (length vs)) eqn:Harity; [| discriminate].
+          inversion Hfind; subst bound body'.
+          split; [right; reflexivity |].
+          intros r Hbody.
+          apply Nat.eqb_eq in Harity.
+          rewrite length_rev, <- Harity in Hbody.
+          cbn [chain]; eapply pyeval_ifexp_true; [| exact Hbody].
+          rewrite <- Heq; apply Htag.
+        * destruct (IH bound body' Hfind) as [Hbound Hrest].
+          split; [exact Hbound |].
+          intros r Hbody; cbn [chain]; eapply pyeval_ifexp_false.
+          -- rewrite <- Heq; apply Htag.
+          -- apply Hrest; exact Hbody.
+      + inversion Hfind; subst bound body'.
+        split; [left; reflexivity |].
+        intros r Hbody.
+        cbn [length seq map bind_fields lams fold_left] in Hbody.
+        rewrite Nat.add_0_r in Hbody.
+        exact Hbody. }
+  destruct (Hchain brs benv body Hbranch) as [Hbindings Hselected].
+  split; [exact Hbindings |].
+  intros r Hbody.
+  change (pyevaluate py_env
+    (PyCall (PyLambda (PyLocal depth) (chain brs)) (translate_aux depth scrut)) r).
+  eapply pyeval_call; [apply pyeval_lambda | exact Hscrut |].
+  apply pycall_clos; apply Hselected; exact Hbody.
+Qed.
+
+(** 選ばれたフィールドを lambda の引数に渡すと、分岐本体に対応する環境が得られる。
+    空の束縛はワイルドカードに対応する。対象を保存する一時変数もここで扱い、
+    分岐列の探索や本体自身の意味保存は含めない。 *)
+Lemma bind_fields_context ml_env py_env g vs pvs benv body :
+  environment_relation ml_env py_env -> values_relation vs pvs ->
+  (benv = [] \/ benv = rev vs) ->
+  let depth := nesting_depth ml_env in
+  let body_env := push_all benv ml_env in
+  exists py_body_env, environment_relation body_env py_body_env /\
+    forall r,
+      pyevaluate py_body_env (translate_aux (nesting_depth body_env) body) r ->
+      pyevaluate ((PyLocal depth, PyVTuple (PyVStr g :: pvs)) :: py_env)
+        (bind_fields (PyLocal depth) (map PyLocal (seq depth (length benv)))
+          (translate_aux (depth + length benv) body)) r.
+Proof.
+  intros Henv Hvalues Hbound; cbn zeta.
+  set (depth := nesting_depth ml_env).
+  set (case_env := (PyLocal depth, PyVTuple (PyVStr g :: pvs)) :: py_env).
+  assert (Hcase : environment_relation ml_env case_env).
+  { pose proof (environment_relation_push ml_env py_env (VCons g vs)
+      (PyVTuple (PyVStr g :: pvs)) Henv (VR_cons g vs pvs Hvalues)) as Hp.
+    inversion Hp as [env pe Hlocals Hglobals]; subst.
+    cbn [push locals_of] in Hlocals.
+    inversion Hlocals; subst.
+    constructor; assumption. }
+  destruct Hbound as [-> | ->].
+  - replace (push_all [] ml_env) with ml_env by (destruct ml_env; reflexivity).
+    exists case_env; split; [exact Hcase |].
+    cbn [length seq map bind_fields lams fold_left].
+    rewrite Nat.add_0_r; exact (fun r H => H).
+  - (* 名前付きの引数列を追加しても、環境の対応は保たれる。 *)
+    assert (Hextend : forall vs pvs, values_relation vs pvs -> forall env pe,
+      environment_relation env pe ->
+      environment_relation (push_all (rev vs) env)
+        (rev (combine (map PyLocal (seq (nesting_depth env) (length vs))) pvs) ++ pe)).
+    { intros vs' pvs' Hvals; induction Hvals as [|v pv vs' pvs' Hv Hvs IH];
+        intros env pe Hrelated.
+      - destruct env; exact Hrelated.
+      - specialize (IH (push v env)
+          ((PyLocal (nesting_depth env), pv) :: pe)
+          (environment_relation_push env pe v pv Hrelated Hv)).
+        cbn [length seq map combine rev].
+        rewrite <- app_assoc; cbn [app].
+        replace (push_all (rev vs' ++ [v]) env) with
+          (push_all (rev vs') (push v env)).
+        + exact IH.
+        + destruct env; unfold push_all, push, locals_of, globals_of; cbn.
+          rewrite <- app_assoc; reflexivity. }
+    (* 評価済みの引数列を、lambda 列に一つずつ渡す。 *)
+    assert (Happly : forall xs vals es cenv pf code,
+      Forall2 (fun e v => pyevaluate case_env e (Ok v)) es vals ->
+      length xs = length vals ->
+      (forall r, pyevaluate cenv (lams xs code) r -> pyevaluate case_env pf r) ->
+      forall r, pyevaluate (rev (combine xs vals) ++ cenv) code r ->
+      pyevaluate case_env (fold_left PyCall es pf) r).
+    { intros xs vals es cenv pf code Hargs; revert xs cenv pf.
+      induction Hargs as [|e v es vals He Hargs IH];
+        intros xs cenv pf Hlength Hhead r Hbody.
+      - destruct xs; [| discriminate].
+        apply Hhead; exact Hbody.
+      - destruct xs as [|x xs]; [discriminate |].
+        injection Hlength as Hlength.
+        cbn [fold_left].
+        eapply IH with (cenv := (x, v) :: cenv).
+        + exact Hlength.
+        + intros r' Htail; eapply pyeval_call.
+          * apply Hhead; apply pyeval_lambda.
+          * exact He.
+          * apply pycall_clos; exact Htail.
+        + cbn [combine rev] in Hbody.
+          rewrite <- app_assoc in Hbody; exact Hbody. }
+    assert (Hlen : length vs = length pvs).
+    { clear Hcase Happly case_env; induction Hvalues; cbn; congruence. }
+    (* nth_error による点ごとの評価から、引数列の対応を作る。 *)
+    assert (Hpointwise : forall (es : list pyexpr) (vals : list pval),
+      length es = length vals ->
+      (forall k e v, nth_error es k = Some e -> nth_error vals k = Some v ->
+        pyevaluate case_env e (Ok v)) ->
+      Forall2 (fun e v => pyevaluate case_env e (Ok v)) es vals).
+    { induction es as [|e es IH]; intros vals Hlength Hnth;
+        destruct vals as [|v vals]; try discriminate.
+      - constructor.
+      - constructor.
+        + apply (Hnth 0); reflexivity.
+        + apply IH; [cbn in Hlength; lia |].
+          intros k e' v' He Hv; apply (Hnth (S k)); assumption. }
+    assert (Hfields : Forall2 (fun e v => pyevaluate case_env e (Ok v))
+      (map (fun k => PySubscript (PyName (PyLocal depth))
+        (PyInt (Z.of_nat (S k)))) (seq 0 (length vs))) pvs).
+    { apply Hpointwise.
+      - rewrite length_map, length_seq; exact Hlen.
+      - intros k e v He Hv.
+        rewrite nth_error_map, nth_error_seq in He.
+        destruct (k <? length vs) eqn:Hk; cbn in He; [| discriminate].
+        inversion He; subst e.
+        eapply pyeval_subscript_ok.
+        + apply pyeval_name; unfold case_env; cbn [plookup pident_eqb].
+          rewrite Nat.eqb_refl; reflexivity.
+        + apply pyeval_int.
+        + lia.
+        + change (nth_error (PyVStr g :: pvs) (Z.to_nat (Z.of_nat (S k))) = Some v).
+          rewrite Nat2Z.id; exact Hv. }
+    exists (rev (combine (map PyLocal (seq depth (length vs))) pvs) ++ case_env).
+    split; [apply Hextend; assumption |].
+    intros r Hbody.
+    assert (Hdepth : nesting_depth (push_all (rev vs) ml_env) = depth + length vs).
+    { unfold nesting_depth, push_all, locals_of; rewrite length_app, length_rev.
+      unfold depth, nesting_depth, locals_of; lia. }
+    rewrite Hdepth in Hbody; rewrite length_rev.
+    unfold bind_fields; rewrite length_map, length_seq.
+    eapply Happly with (cenv := case_env) (vals := pvs).
+    + exact Hfields.
+    + rewrite length_map, length_seq; exact Hlen.
+    + intros r' H; exact H.
+    + exact Hbody.
+Qed.
+
 (** match の分岐選択とフィールド束縛が、対応する本体の評価環境を作る。
     対象の評価結果が対応し、MiniML で分岐が選ばれたなら、その分岐の本体に
     対応する Python 環境が存在する。そこで本体を評価した結果は、翻訳した
@@ -142,7 +336,157 @@ Lemma translate_case_context ml_env py_env scrut brs g vs pvs benv body :
       pyevaluate py_body_env (translate_aux (nesting_depth body_env) body) r ->
       pyevaluate py_env (translate_aux (nesting_depth ml_env) (MLcase scrut brs)) r.
 Proof.
-Admitted.
+  intros Henv Hvalues Hbranch Hscrut.
+  destruct (translate_case_select (nesting_depth ml_env) py_env scrut brs
+    g vs pvs benv body Hbranch Hscrut) as [Hbindings Hselect].
+  destruct (bind_fields_context ml_env py_env g vs pvs benv body
+    Henv Hvalues Hbindings) as [py_body_env [Hbodyenv Hfields]].
+  exists py_body_env; split; [exact Hbodyenv |].
+  intros r Hbody; apply Hselect; apply Hfields; exact Hbody.
+Qed.
+
+(** 再帰群の i 番目の関数は、正しい名前・引数・翻訳済み本体を持つ。
+    環境や本体の評価とは独立した、定義列の翻訳と検索の対応。 *)
+Lemma translate_fix_lookup depth defs fs i body :
+  translate_aux depth (MLfix i defs) = PyLetRec fs i ->
+  nth_error defs i = Some (MLlam body) ->
+  nth_error fs i = Some
+    (PyDef (PyLocal (depth + i)) (PyLocal (depth + length defs))
+      (translate_aux (S (depth + length defs)) body)).
+Proof.
+  intros Htranslate Hlookup.
+  cbn [translate_aux] in Htranslate; injection Htranslate as <-.
+  set (n := length defs).
+  match goal with
+  | |- nth_error (?go 0 defs) i = _ =>
+    assert (Hindex : forall es j k b, nth_error es k = Some (MLlam b) ->
+      nth_error (go j es) k = Some
+        (PyDef (PyLocal (depth + (j + k))) (PyLocal (depth + n))
+          (translate_aux (S (depth + n)) b)))
+  end.
+  { induction es as [|e es IH]; intros j k b Hk.
+    - destruct k; discriminate.
+    - destruct k as [|k].
+      + cbn in Hk; inversion Hk; subst e.
+        cbn; rewrite Nat.add_0_r; reflexivity.
+      + cbn in Hk |- *.
+        rewrite (IH (S j) k b Hk).
+        replace (S j + k) with (j + S k) by lia; reflexivity. }
+  specialize (Hindex defs 0 i body Hlookup).
+  exact Hindex.
+Qed.
+
+(** 対応する環境に再帰群を追加しても、環境の対応が保たれる。
+    引数の追加は既存の environment_relation_push に任せる。 *)
+Lemma recursive_environments_related ml_env py_env defs fs i :
+  environment_relation ml_env py_env ->
+  translate_aux (nesting_depth ml_env) (MLfix i defs) = PyLetRec fs i ->
+  environment_relation (push_all (fix_values ml_env defs) ml_env)
+    (rec_env py_env fs ++ py_env).
+Proof.
+  intros Henv Htranslate.
+  set (d := nesting_depth ml_env) in *.
+  set (n := length defs) in *.
+  assert (Hsame : forall j, translate_aux d (MLfix j defs) = PyLetRec fs j).
+  { intros j; cbn [translate_aux] in Htranslate |- *; congruence. }
+  cbn [translate_aux] in Htranslate; injection Htranslate as Hdefs.
+  match type of Hdefs with
+  | ?go 0 defs = fs =>
+    assert (Hlength : forall es j, length (go j es) = length es)
+      by (induction es; intros j; cbn; auto)
+  end.
+  assert (Hlenfs : length fs = n).
+  { rewrite <- Hdefs; apply Hlength. }
+  match type of Hdefs with
+  | ?go 0 defs = fs =>
+    assert (Hnames : forall es j,
+      map (fun jf => match snd jf with PyDef f _ _ =>
+        (f, PyVRec py_env fs (fst jf)) end)
+        (combine (seq j (length es)) (go j es)) =
+      map (fun k => (PyLocal (d + k), PyVRec py_env fs k)) (seq j (length es)))
+  end.
+  { induction es; intros j; cbn; [reflexivity | rewrite IHes; reflexivity]. }
+  assert (Hform : rec_env py_env fs =
+    map (fun k => (PyLocal (d + k), PyVRec py_env fs k)) (seq 0 n)).
+  { unfold rec_env; rewrite Hlenfs.
+    pose proof (Hnames defs 0) as H; rewrite Hdefs in H; exact H. }
+  (* 新しい再帰名は対応するクロージャを返す。 *)
+  assert (Hget : forall count start j, start <= j < start + count ->
+    plookup (PyLocal (d + j))
+      (map (fun k => (PyLocal (d + k), PyVRec py_env fs k)) (seq start count)
+        ++ py_env) = Some (PyVRec py_env fs j)).
+  { induction count as [|count IH]; intros start j Hrange; [lia |].
+    cbn [seq map app plookup pident_eqb].
+    destruct (Nat.eqb (d + j) (d + start)) eqn:Heq.
+    - apply Nat.eqb_eq in Heq; assert (j = start) by lia; subst; reflexivity.
+    - apply Nat.eqb_neq in Heq; apply IH; lia. }
+  (* 追加した名前と異なる名前の検索結果は変わらない。 *)
+  assert (Hskip : forall ks x,
+    (forall j, In j ks -> x <> PyLocal (d + j)) ->
+    plookup x (map (fun k => (PyLocal (d + k), PyVRec py_env fs k)) ks ++ py_env) =
+    plookup x py_env).
+  { induction ks as [|k ks IH]; intros x Havoid; [reflexivity |].
+    cbn [map app plookup].
+    assert (Hneq : pident_eqb x (PyLocal (d + k)) = false).
+    { destruct x as [a|g|]; cbn [pident_eqb]; auto.
+      apply Nat.eqb_neq; intros Heq.
+      apply (Havoid k (or_introl eq_refl)); subst; reflexivity. }
+    rewrite Hneq; apply IH; intros j Hj; apply Havoid; right; exact Hj. }
+  (* 局所変数の全検索結果が対応すれば、locals_relation を構成できる。 *)
+  assert (Hcomplete : forall xs pe,
+    (forall k v, nth_error xs k = Some v ->
+      exists pv, plookup (PyLocal (length xs - S k)) pe = Some pv /\ value_relation v pv) ->
+    locals_relation xs pe).
+  { induction xs as [|v xs IH]; intros pe Hlookup; [constructor |].
+    destruct (Hlookup 0 v eq_refl) as [pv [Hp Hv]].
+    cbn [length Nat.sub] in Hp; rewrite Nat.sub_0_r in Hp.
+    econstructor; [exact Hp | exact Hv |].
+    apply IH; intros k w Hw; exact (Hlookup (S k) w Hw). }
+  assert (Hfixlen : length (fix_values ml_env defs) = n).
+  { unfold fix_values; rewrite length_rev, length_map, length_seq; reflexivity. }
+  inversion Henv as [env pe Hlocals Hglobals]; subst env pe.
+  constructor.
+  - unfold push_all, locals_of.
+    apply Hcomplete; intros k v Hnth.
+    destruct (lt_dec k n) as [Hnew | Hold].
+    + rewrite nth_error_app1 in Hnth by (rewrite Hfixlen; exact Hnew).
+      unfold fix_values in Hnth.
+      rewrite nth_error_rev, length_map, length_seq in Hnth.
+      assert (Hkn : (k <? n) = true) by (apply Nat.ltb_lt; exact Hnew).
+      change ((k <? length defs) = true) in Hkn.
+      rewrite Hkn, nth_error_map, nth_error_seq in Hnth.
+      assert (Hj : length defs - S k < length defs) by (unfold n in Hnew; lia).
+      rewrite (proj2 (Nat.ltb_lt _ _) Hj) in Hnth; cbn in Hnth.
+      inversion Hnth; subst v.
+      exists (PyVRec py_env fs (length defs - S k)); split.
+      * rewrite length_app, Hfixlen.
+        replace (n + length (match ml_env with Environment l _ => l end) - S k)
+          with (d + (length defs - S k))
+          by (unfold d, nesting_depth, locals_of, n; lia).
+        rewrite Hform; apply Hget; unfold n; lia.
+      * apply VR_fix; [exact Henv | apply Hsame].
+    + rewrite nth_error_app2 in Hnth by (rewrite Hfixlen; lia).
+      rewrite Hfixlen in Hnth.
+      destruct (locals_relation_lookup _ py_env (S (k - n)) v Hlocals
+        (Nat.lt_0_succ _) Hnth) as [pv [Hp Hv]].
+      exists pv; split; [| exact Hv].
+      rewrite length_app, Hfixlen.
+      replace (n + length (match ml_env with Environment l _ => l end) - S k)
+        with (length (locals_of ml_env) - S (k - n))
+        by (unfold locals_of; lia).
+      rewrite Hform, Hskip; [exact Hp |].
+      intros j Hj Heq; inversion Heq.
+      assert (Hbound : k - n < length (locals_of ml_env)).
+      { apply nth_error_Some; unfold locals_of; rewrite Hnth; discriminate. }
+      unfold d, nesting_depth in *; lia.
+  - cbn [push_all globals_of].
+    inversion Hglobals as [G pe Hlookup]; subst.
+    constructor; intros g v Hg.
+    destruct (Hlookup g v Hg) as [pv [Hp Hv]].
+    exists pv; split; [| exact Hv].
+    rewrite Hform, Hskip; [exact Hp |].
+    intros j Hj Heq; discriminate.
+Qed.
 
 (** 局所再帰関数の呼び出しが、対応する本体の評価環境を作る。
     関数値と引数が対応するなら、MiniML で引数と再帰群を追加した環境に
@@ -158,7 +502,29 @@ Lemma recursive_call_context ml_env defs i body v pf pv :
       pyevaluate py_body_env (translate_aux (nesting_depth body_env) body) r ->
       pycall pf pv r.
 Proof.
-Admitted.
+  intros Hfunction Harg Hlookup.
+  inversion Hfunction as [| | | | env defs' j py_env fs Henv Htranslate]; subst.
+  pose proof (translate_fix_lookup (nesting_depth ml_env) defs fs i body
+    Htranslate Hlookup) as Hdef.
+  pose proof (recursive_environments_related ml_env py_env defs fs i
+    Henv Htranslate) as Hrecenv.
+  pose proof (environment_relation_push _ _ v pv Hrecenv Harg) as Hbodyenv.
+  exists ((PyLocal (nesting_depth (push_all (fix_values ml_env defs) ml_env)), pv)
+    :: rec_env py_env fs ++ py_env).
+  split; [exact Hbodyenv |].
+  assert (Hdepth : nesting_depth (push_all (fix_values ml_env defs) ml_env) =
+    nesting_depth ml_env + length defs).
+  { unfold nesting_depth, push_all, locals_of, fix_values.
+    rewrite length_app, length_rev, length_map, length_seq; lia. }
+  intros r Hbody.
+  change (pyevaluate
+    ((PyLocal (nesting_depth (push_all (fix_values ml_env defs) ml_env)), pv)
+      :: rec_env py_env fs ++ py_env)
+    (translate_aux (S (nesting_depth (push_all (fix_values ml_env defs) ml_env))) body) r)
+    in Hbody.
+  rewrite Hdepth in Hbody.
+  eapply pycall_rec; [exact Hdef | exact Hbody].
+Qed.
 
 Scheme evaluate_mut := Induction for evaluate Sort Prop
 with evaluate_list_mut := Induction for evaluate_list Sort Prop
@@ -166,7 +532,7 @@ with evaluate_application_mut := Induction for evaluate_application Sort Prop
 with apply_closure_mut := Induction for apply_closure Sort Prop.
 
 (** 式の正常終了の保存。評価の四つの関係を相互帰納法で扱う。
-    match と局所再帰の二つの補助補題が未証明であることには注意。 *)
+    分岐選択・フィールド束縛・再帰定義検索・再帰環境対応の補題を用いる。 *)
 Lemma translate_aux_correct py_env ml_env ml_expr v :
   evaluate ml_env ml_expr (Ok v) ->
   environment_relation ml_env py_env ->
