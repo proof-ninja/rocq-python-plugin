@@ -1,7 +1,8 @@
 (** 翻訳の正しさ (前向きシミュレーション) の主張。
 
-    *** 注意: このファイルの定理はすべて [Admitted] (未証明) である。***
-    主張が実際に成り立つか (追加の仮定が要らないか) も未確認。 *)
+    式の正常終了の保存は、下記の四つの補助補題を仮定して証明する。
+    補助補題とプログラム全体の定理は [Admitted] (未証明) のままであり、
+    翻訳全体の正しさが証明済みという意味ではない。 *)
 From Stdlib Require Import String ZArith List.
 From PyCert Require Import Common Python PythonSem.
 From RocqPython Require Import MiniML MiniMLSem Translate.
@@ -71,8 +72,69 @@ Definition result_relation (ml_result : result ml_val) (py_result : result pval)
 
 (** * 式の翻訳の正しさ *)
 
-(** 補題 (帰納法の本体)。深さが一般の値 ([nesting_depth ml_env]) でも成り立つ形でないと、
-    部分式についての帰納法の仮定が使えない。 *)
+(** 環境対応から、局所・グローバルの検索結果の対応を取り出す。 *)
+Lemma environment_relation_lookup ml_env py_env :
+  environment_relation ml_env py_env ->
+  (forall n v, 0 < n ->
+     nth_error (locals_of ml_env) (pred n) = Some v ->
+     exists pv, plookup (PyLocal (nesting_depth ml_env - n)) py_env = Some pv /\
+                value_relation v pv) /\
+  (forall g v, lookup_global ml_env g = Some v ->
+     exists pv, plookup (PyGlobal g) py_env = Some pv /\ value_relation v pv).
+Proof.
+Admitted.
+
+(** 引数または let の値を、新しい局所名で束縛する。 *)
+Lemma environment_relation_push ml_env py_env v pv :
+  environment_relation ml_env py_env -> value_relation v pv ->
+  environment_relation (push v ml_env)
+    ((PyLocal (nesting_depth ml_env), pv) :: py_env).
+Proof.
+Admitted.
+
+(** match の分岐選択とフィールド束縛。
+    本体の保存は仮定として受け取り、評価の帰納仮説から適用する。 *)
+Lemma translate_case_correct ml_env py_env scrut brs g vs pvs benv body v :
+  environment_relation ml_env py_env ->
+  values_relation vs pvs ->
+  find_branch g vs brs = Some (benv, body) ->
+  pyevaluate py_env (translate_aux (nesting_depth ml_env) scrut)
+    (Ok (PyVTuple (PyVStr g :: pvs))) ->
+  (forall body_env, environment_relation (push_all benv ml_env) body_env ->
+     exists pv,
+       pyevaluate body_env
+         (translate_aux (nesting_depth (push_all benv ml_env)) body) (Ok pv) /\
+       value_relation v pv) ->
+  exists pv,
+    pyevaluate py_env (translate_aux (nesting_depth ml_env) (MLcase scrut brs)) (Ok pv) /\
+    value_relation v pv.
+Proof.
+Admitted.
+
+(** 局所再帰の呼び出しで使う定義と環境の対応。
+    関数本体の評価は含めず、帰納仮説を適用できる環境までを扱う。 *)
+Lemma recursive_call_environment_related ml_env py_env defs fs i body v pv :
+  environment_relation ml_env py_env -> value_relation v pv ->
+  translate_aux (nesting_depth ml_env) (MLfix i defs) = PyLetRec fs i ->
+  nth_error defs i = Some (MLlam body) ->
+  exists f,
+    nth_error fs i = Some
+      (PyDef f (PyLocal (nesting_depth ml_env + length defs))
+        (translate_aux (S (nesting_depth ml_env + length defs)) body)) /\
+    environment_relation (push v (push_all (fix_values ml_env defs) ml_env))
+      ((PyLocal (nesting_depth ml_env + length defs), pv) :: rec_env py_env fs ++ py_env) /\
+    nesting_depth (push v (push_all (fix_values ml_env defs) ml_env)) =
+      S (nesting_depth ml_env + length defs).
+Proof.
+Admitted.
+
+Scheme evaluate_mut := Induction for evaluate Sort Prop
+with evaluate_list_mut := Induction for evaluate_list Sort Prop
+with evaluate_application_mut := Induction for evaluate_application Sort Prop
+with apply_closure_mut := Induction for apply_closure Sort Prop.
+
+(** 式の正常終了の保存。評価の四つの関係を相互帰納法で扱う。
+    四つの補助補題が未証明であることには注意。 *)
 Lemma translate_aux_correct py_env ml_env ml_expr v :
   evaluate ml_env ml_expr (Ok v) ->
   environment_relation ml_env py_env ->
@@ -80,7 +142,150 @@ Lemma translate_aux_correct py_env ml_env ml_expr v :
     pyevaluate py_env (translate_aux (nesting_depth ml_env) ml_expr) (Ok pv) /\
     value_relation v pv.
 Proof.
-Admitted.
+  intros Hevaluate.
+  remember (Ok v) as r eqn:Heq in Hevaluate.
+  revert v Heq py_env.
+  apply evaluate_mut with (e := ml_env) (m := ml_expr) (r := r) (e0 := Hevaluate)
+    (P := fun env e r _ =>
+      forall v, r = Ok v -> forall py_env,
+      environment_relation env py_env ->
+      exists pv,
+        pyevaluate py_env (translate_aux (nesting_depth env) e) (Ok pv) /\
+        value_relation v pv)
+    (P0 := fun env es r _ =>
+      forall vs, r = Ok vs -> forall py_env,
+      environment_relation env py_env ->
+      exists pvs,
+        pyevaluate_list py_env (map (translate_aux (nesting_depth env)) es) (Ok pvs) /\
+        values_relation vs pvs)
+    (P1 := fun env vf args r _ =>
+      forall v, r = Ok v -> forall py_env pvf pf,
+      environment_relation env py_env -> value_relation vf pvf ->
+      pyevaluate py_env pf (Ok pvf) ->
+      exists pv,
+        pyevaluate py_env
+          (fold_left PyCall (map (translate_aux (nesting_depth env)) args) pf) (Ok pv) /\
+        value_relation v pv)
+    (P2 := fun vf va r _ =>
+      forall v, r = Ok v -> forall pf pa,
+      value_relation vf pf -> value_relation va pa ->
+      exists pv, pycall pf pa (Ok pv) /\ value_relation v pv);
+    clear ml_env ml_expr r Hevaluate.
+  - (* 局所変数 *)
+    intros env n v Hpos Hnth v' Heq py_env Henv; inversion Heq; subst v'.
+    destruct (proj1 (environment_relation_lookup env py_env Henv) n v Hpos Hnth)
+      as [pv [Hlookup Hvalue]].
+    exists pv; split; [apply pyeval_name; exact Hlookup | exact Hvalue].
+  - (* lambda *)
+    intros env b v Heq py_env Henv; inversion Heq; subst.
+    eexists; split; [apply pyeval_lambda | apply VR_clos; exact Henv].
+  - (* 関数適用 *)
+    intros env f args vf r Hf IHf Happ IHapp v Heq py_env Henv.
+    destruct (IHf vf eq_refl py_env Henv) as [pf [Hpf Hrel]].
+    change (exists pv, pyevaluate py_env
+      (fold_left PyCall (map (translate_aux (nesting_depth env)) args)
+        (translate_aux (nesting_depth env) f)) (Ok pv) /\ value_relation v pv).
+    eapply IHapp; eauto.
+  - intros env f args m Hf IHf v Heq; discriminate.
+  - (* let *)
+    intros env e1 e2 v r H1 IH1 H2 IH2 w Heq py_env Henv.
+    destruct (IH1 v eq_refl py_env Henv) as [pv [Hpv Hrel]].
+    destruct (IH2 w Heq _ (environment_relation_push env py_env v pv Henv Hrel))
+      as [pw [Hpw Hw]].
+    exists pw; split; [| exact Hw].
+    cbn [translate_aux]; eapply pyeval_call.
+    + apply pyeval_lambda.
+    + exact Hpv.
+    + apply pycall_clos; exact Hpw.
+  - intros env e1 e2 m H1 IH1 v Heq; discriminate.
+  - (* グローバル変数 *)
+    intros env g v Hlookup w Heq py_env Henv; inversion Heq; subst.
+    destruct (proj2 (environment_relation_lookup env py_env Henv) g w Hlookup)
+      as [pv [Hp Hrel]].
+    exists pv; split; [apply pyeval_name; exact Hp | exact Hrel].
+  - (* コンストラクタ *)
+    intros env g args r Hargs IHargs v Heq py_env Henv.
+    destruct r as [vs|m]; cbn [map_result] in Heq; inversion Heq; subst.
+    destruct (IHargs vs eq_refl py_env Henv) as [pvs [Hpvs Hrel]].
+    exists (PyVTuple (PyVStr g :: pvs)); split; [| constructor; exact Hrel].
+    change (pyevaluate py_env
+      (PyTuple (PyStr g :: map (translate_aux (nesting_depth env)) args))
+      (Ok (PyVTuple (PyVStr g :: pvs)))).
+    apply pyeval_tuple with (r := Ok (PyVStr g :: pvs)).
+    apply pyeval_list_cons; [apply pyeval_str | exact Hpvs].
+  - (* match *)
+    intros env s brs g vs benv b r Hs IHs Hbranch Hb IHb v Heq py_env Henv.
+    destruct (IHs (VCons g vs) eq_refl py_env Henv) as [ps [Hps Hrel]].
+    inversion Hrel; subst.
+    eapply translate_case_correct; eauto.
+  - intros env s brs m Hs IHs v Heq; discriminate.
+  - (* 局所再帰群の生成 *)
+    intros env i defs Hi v Heq py_env Henv; inversion Heq; subst.
+    cbn [translate_aux].
+    eexists; split.
+    + apply pyeval_letrec.
+      match goal with
+      | |- i < length (?go 0 defs) =>
+          assert (Hlen : forall es j, length (go j es) = length es)
+            by (induction es; intros j; cbn; auto);
+          rewrite Hlen; exact Hi
+      end.
+    + apply VR_fix; [exact Henv | reflexivity].
+  - intros env m v Heq; discriminate.
+  - (* dummy *)
+    intros env v Heq py_env Henv; inversion Heq; subst.
+    eexists; split; [apply pyeval_none | apply VR_dummy].
+  - (* magic *)
+    intros env e r He IHe v Heq py_env Henv; apply (IHe v Heq py_env Henv).
+  - (* 整数 *)
+    intros env n v Heq py_env Henv; inversion Heq; subst.
+    eexists; split; [apply pyeval_int | apply VR_uint].
+  - (* 空の式列 *)
+    intros env vs Heq py_env Henv; inversion Heq; subst.
+    exists []; split; constructor.
+  - (* 式列の先頭と残り *)
+    intros env e es v vs He IHe Hes IHes ws Heq py_env Henv; inversion Heq; subst.
+    destruct (IHe v eq_refl py_env Henv) as [pv [Hpv Hv]].
+    destruct (IHes vs eq_refl py_env Henv) as [pvs [Hpvs Hvs]].
+    exists (pv :: pvs); split; cbn; constructor; assumption.
+  - intros env e es m He IHe vs Heq; discriminate.
+  - intros env e es v m He IHe Hes IHes vs Heq; discriminate.
+  - (* 引数なし *)
+    intros env vf v Heq py_env pvf pf Henv Hrel Hpf; inversion Heq; subst.
+    exists pvf; split; assumption.
+  - (* 引数を一つ適用してから、残りを適用 *)
+    intros env vf a rest va vf' r Ha IHa Hcall IHcall Hrest IHrest
+      v Heq py_env pvf pf Henv Hrel Hpf.
+    destruct (IHa va eq_refl py_env Henv) as [pa [Hpa Hra]].
+    destruct (IHcall vf' eq_refl pvf pa Hrel Hra) as [pf' [Hpf' Hrf']].
+    cbn [map fold_left].
+    eapply IHrest; eauto using pyeval_call.
+  - intros env vf a rest m Ha IHa v Heq; discriminate.
+  - intros env vf a rest va m Ha IHa Hcall IHcall v Heq; discriminate.
+  - (* 通常のクロージャ呼び出し *)
+    intros env b v r Hb IHb w Heq pf pa Hf Ha.
+    inversion Hf; subst.
+    match goal with Henv : environment_relation env ?pe |- _ =>
+      destruct (IHb w eq_refl _ (environment_relation_push env pe v pa Henv Ha))
+        as [pw [Hpw Hw]]
+    end.
+    exists pw; split; [apply pycall_clos; exact Hpw | exact Hw].
+  - (* 局所再帰クロージャ呼び出し *)
+    intros env defs i b v r Hnth Hb IHb w Heq pf pa Hf Ha.
+    inversion Hf; subst.
+    match goal with
+    | Henv : environment_relation env ?pe,
+      Htranslate : translate_aux (nesting_depth env) (MLfix i defs) = PyLetRec ?fs i |- _ =>
+      destruct (recursive_call_environment_related env pe defs fs i b v pa
+        Henv Ha Htranslate Hnth) as [f [Hdef [Hbodyenv Hdepth]]];
+      destruct (IHb w eq_refl _ Hbodyenv) as [pw [Hpw Hw]];
+      rewrite Hdepth in Hpw;
+      exists pw; split; [eapply pycall_rec; eauto | exact Hw]
+    end.
+  - (* 現在の value_relation は VGFix を含まない。 *)
+    intros env gs bodies j b v r Hnth Hb IHb w Heq pf pa Hf Ha.
+    inversion Hf.
+Qed.
 
 (** MiniML の式 [ml_expr] が、グローバル環境 [ml_globals] だけの環境 ([init_env ml_globals])
     のもとで値 [v] に評価される ([Ok v]) なら、[ml_expr] を翻訳した Python の式を、
