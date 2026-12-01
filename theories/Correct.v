@@ -1,7 +1,8 @@
 (** 翻訳の正しさ (前向きシミュレーション) の主張。
 
-    補助補題とプログラム全体の定理は [Admitted] (未証明) のままであり、
-    翻訳全体の正しさが証明済みという意味ではない。 *)
+    式の正常終了の保存と、整数・有限データ・関数呼び出しの観測結果の保存は証明済み。
+    プログラム全体の定理は [Admitted] (未証明) のままであり、
+    印字後の実際の Python の実行まで保証するものではない。 *)
 From Stdlib Require Import String ZArith List Lia.
 From PyCert Require Import Common Python PythonSem.
 From RocqPython Require Import MiniML MiniMLSem Translate.
@@ -700,6 +701,136 @@ Proof.
   intros Hevaluate Hglobals.
   exact (translate_aux_correct py_env (init_env ml_globals) ml_expr v Hevaluate
            (ER (init_env ml_globals) py_env (LR_nil py_env) Hglobals)).
+Qed.
+
+(** * 外から観測できる結果の保存
+
+    value_relation は関数の表現に translate_aux を使うが、それだけで
+    関数の振る舞いを正しいと仮定するわけではない。まず、対応する関数と引数の
+    正常終了する呼び出しが、対応する結果を返すことを独立した補題として示す。 *)
+Lemma related_function_call_correct vf pf va pa v :
+  value_relation vf pf -> value_relation va pa ->
+  apply_closure vf va (Ok v) ->
+  exists pv, pycall pf pa (Ok pv) /\ value_relation v pv.
+Proof.
+  intros Hfunction Harg Hcall.
+  inversion Hcall as [env b a r Hb | env defs i b a r Hnth Hb |
+    env gs bodies j b a r Hnth Hb]; subst.
+  - inversion Hfunction; subst.
+    match goal with
+    | Henv : environment_relation ?env ?pe,
+      Hbody : evaluate (push ?a ?env) ?body (Ok ?w) |- _ =>
+      destruct (translate_aux_correct _ _ _ _ Hbody
+        (environment_relation_push env pe a pa Henv Harg)) as [pv [Hpv Hvalue]]
+    end.
+    exists pv; split; [apply pycall_clos; exact Hpv | exact Hvalue].
+  - destruct (recursive_call_context env defs i b va pf pa Hfunction Harg Hnth)
+      as [body_env [Henv Hcontext]].
+    destruct (translate_aux_correct _ _ _ _ Hb Henv) as [pv [Hpv Hvalue]].
+    exists pv; split; [apply Hcontext; exact Hpv | exact Hvalue].
+  - inversion Hfunction.
+Qed.
+
+(** 観測対象は、関数を含まない有限のデータ木。
+    この型と両言語での表現は translate や value_relation に依存しない。
+    通常の nat や list も、コンストラクタからなるデータ木として表せる。 *)
+Inductive observable_data : Type :=
+| DataInt (n : Z)
+| DataDummy
+| DataConstructor (tag : global) (fields : list observable_data).
+
+Fixpoint ml_data_value (d : observable_data) : ml_val :=
+  match d with
+  | DataInt n => VUint n
+  | DataDummy => VDummy
+  | DataConstructor tag fields =>
+      VCons tag
+        ((fix go (ds : list observable_data) : list ml_val :=
+          match ds with [] => [] | d :: ds => ml_data_value d :: go ds end) fields)
+  end.
+
+Fixpoint py_data_value (d : observable_data) : pval :=
+  match d with
+  | DataInt n => PyVInt n
+  | DataDummy => PyVNone
+  | DataConstructor tag fields =>
+      PyVTuple (PyVStr tag ::
+        (fix go (ds : list observable_data) : list pval :=
+          match ds with [] => [] | d :: ds => py_data_value d :: go ds end) fields)
+  end.
+
+(** データについて value_relation が述べるのは、指定した表現との一致だけである。
+    関数の対応や翻訳器の定義を使って、別のデータを対応させる余地はない。 *)
+Lemma data_value_relation d pv :
+  value_relation (ml_data_value d) pv <-> pv = py_data_value d.
+Proof.
+  revert d pv; fix IH 1; intros d pv.
+  destruct d as [n| |tag fields].
+  - split; [intros H; inversion H; reflexivity | intros ->; constructor].
+  - split; [intros H; inversion H; reflexivity | intros ->; constructor].
+  - assert (Hfields : forall pvs,
+      values_relation (map ml_data_value fields) pvs <-> pvs = map py_data_value fields).
+    { induction fields as [|d fields IHfields]; intros pvs.
+      - split; [intros H; inversion H; reflexivity | intros ->; constructor].
+      - split.
+        + intros H; inversion H as [|v pv' vs pvs' Hv Hvs]; subst.
+          apply IH in Hv; apply IHfields in Hvs; subst; reflexivity.
+        + intros ->; constructor.
+          * apply IH; reflexivity.
+          * apply IHfields; reflexivity. }
+    split.
+    + intros H; inversion H as [g vs pvs Hvalues | | | |]; subst.
+      change (values_relation (map ml_data_value fields) pvs) in Hvalues.
+      apply Hfields in Hvalues; subst; reflexivity.
+    + intros ->; constructor.
+      change (values_relation (map ml_data_value fields) (map py_data_value fields)).
+      apply Hfields; reflexivity.
+Qed.
+
+(** 閉じた ML 式が有限データ d を返すなら、翻訳後も同じ d の Python 表現を返す。
+    主張に value_relation は現れず、期待する出力は翻訳器と独立に定義されている。
+    関数や局所再帰を途中で使うことは制限しない。対象は PythonSem 上の評価である。 *)
+Corollary translate_preserves_data e d :
+  evaluate (init_env []) e (Ok (ml_data_value d)) ->
+  pyevaluate prelude_env (translate e) (Ok (py_data_value d)).
+Proof.
+  intros Hevaluate.
+  assert (Hglobals : globals_relation [] prelude_env).
+  { constructor; intros g v H; discriminate. }
+  destruct (translate_correct _ _ _ _ Hevaluate Hglobals) as [pv [Hpv Hvalue]].
+  apply data_value_relation in Hvalue; subst; exact Hpv.
+Qed.
+
+(** 特に、変換前が整数 n を返すなら、変換後も同じ整数 n を返す。 *)
+Corollary translate_preserves_integer e n :
+  evaluate (init_env []) e (Ok (VUint n)) ->
+  pyevaluate prelude_env (translate e) (Ok (PyVInt n)).
+Proof.
+  exact (translate_preserves_data e (DataInt n)).
+Qed.
+
+(** 閉じた ML 式が返した値 vf と、翻訳後が返した一つの値 pf について、
+    任意の有限データを引数にして vf の呼び出しが有限データを返す場合、
+    翻訳後の呼び出しも同じ内容を返す。正常終了の一方向の保存であり、
+    発散・例外を含む観測同値や、任意の外部 Python 関数との同値は主張しない。 *)
+Corollary translate_preserves_function_results e vf :
+  evaluate (init_env []) e (Ok vf) ->
+  exists pf, pyevaluate prelude_env (translate e) (Ok pf) /\
+    forall input output,
+      apply_closure vf (ml_data_value input) (Ok (ml_data_value output)) ->
+      pycall pf (py_data_value input) (Ok (py_data_value output)).
+Proof.
+  intros Hevaluate.
+  assert (Hglobals : globals_relation [] prelude_env).
+  { constructor; intros g v H; discriminate. }
+  destruct (translate_correct _ _ _ _ Hevaluate Hglobals) as [pf [Hpf Hfunction]].
+  exists pf; split; [exact Hpf |].
+  intros input output Hcall.
+  assert (Harg : value_relation (ml_data_value input) (py_data_value input)).
+  { apply data_value_relation; reflexivity. }
+  destruct (related_function_call_correct _ _ _ _ _ Hfunction Harg Hcall)
+    as [pv [Hpv Hvalue]].
+  apply data_value_relation in Hvalue; subst; exact Hpv.
 Qed.
 
 (** * プログラムの翻訳の正しさ *)
