@@ -1,4 +1,4 @@
-(** Python subset (Pycert_translate.py_expr / pystmt) の印字。
+(** Python subset (Pycert_translate.pyexpr / pystmt) の印字。
     ここは信頼の基盤 (TCB) に含まれる。ノードは Python の ast ノード (Name, Tuple,
     Subscript, Compare, IfExp, Call, Lambda) に 1 対 1 で対応する (例外: PyLetRec)。
     例外は、出力の冒頭の補助関数 raise_ ([runtime_prelude]) の呼び出しで表す。
@@ -66,7 +66,7 @@ let newline (ind : int) : string = "\n" ^ String.make ind ' '
 
 (* [ind]: 現在の行のインデント (半角空白の数)。改行するとき、[ind + 4] に揃える。
    後置 ([..] や (..)) の対象になる式は、括弧で囲まれた式・名前・呼び出し・添字。 *)
-let rec py_expr (ind : int) (e : py_expr) : string =
+let rec py_expr (ind : int) (e : pyexpr) : string =
   match e with
   | PyName x -> pident x
   | PyNone -> "None"
