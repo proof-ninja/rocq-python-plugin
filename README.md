@@ -38,12 +38,6 @@ xs = ("Cons", zero, ("Cons", succ(zero), ("Nil",)))   # [0; 1]
 print(sample.g_map(succ)(xs))   # [1; 2] = ("Cons", ("S", ("O",)), ("Cons", ("S", ("S", ("O",))), ("Nil",)))
 ```
 
-### TODO
-
-- [ ] float、primitive string、primitive array
-- [ ] `Extract Inductive` による名前の置き換え
-- [ ] `Extraction Library` (複数ファイルへの抽出)
-
 ## 証明事項
 
 Rocq のプログラム (Extraction が出す MiniML) を Python に変換しても、意味が変わらない。
@@ -60,9 +54,3 @@ MiniML の式 `ml_expr` が、グローバル環境 `ml_globals` だけの環境
 `v` に対応する値 `pv` になる。
 
 ![translate_correct の図](etc/translate_correct.svg)
-
-### TODO
-
-- [ ] `translate_correct` の証明
-- [ ] `translate_program_correct` / `_error` の証明と、前提 `well_formed_program` の定義 (現在は `Parameter`)
-- [ ] 発散と Python の再帰上限の扱い (今は評価が成功する場合のみ)
